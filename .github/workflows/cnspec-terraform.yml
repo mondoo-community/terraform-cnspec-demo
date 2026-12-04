@@ -91,6 +91,7 @@ jobs:
       - name: Prepare SARIF for GitHub code scanning
         run: |
           python3 scripts/cnspec_sarif_for_github.py hcl \
+            --category cnspec-terraform-hcl \
             --tf-root "$TF_DIR" \
             --in "$REPORTS/cnspec-hcl.sarif" \
             --out "$REPORTS/cnspec-hcl.github.sarif" \
@@ -171,6 +172,7 @@ jobs:
       - name: Prepare SARIF for GitHub code scanning
         run: |
           python3 scripts/cnspec_sarif_for_github.py plan \
+            --category cnspec-terraform-plan \
             --tf-root "$TF_DIR" \
             --plan-json "$TF_DIR/tfplan.json" \
             --hcl-sarif "$REPORTS/hcl/cnspec-hcl.github.sarif" \

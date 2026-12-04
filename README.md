@@ -133,11 +133,12 @@ make scan CNSPEC_FLAGS="--config /path/to/service-account.json --incognito"
 
 ## Why the SARIF is post-processed
 
-cnspec's SARIF already carries what GitHub needs: repo-relative paths and line ranges for HCL findings, `security-severity`, `security` tags, remediation help and fingerprints. [`scripts/cnspec_sarif_for_github.py`](scripts/cnspec_sarif_for_github.py) fixes three gaps (cnspec 14.17):
+cnspec's SARIF already carries what GitHub needs: repo-relative paths and line ranges for HCL findings, `security-severity`, `security` tags, remediation help and fingerprints. [`scripts/cnspec_sarif_for_github.py`](scripts/cnspec_sarif_for_github.py) fixes four gaps (cnspec 14.17):
 
 1. **Nested-block duplicates (HCL).** cnspec reports a failing resource once for its block and once for each nested block (`release_channel`, `ip_allocation_policy`, ...). One GKE check became 12 alerts. The script keeps one alert per check and resource block, and drops passing checks. About 310 results become about 85 alerts.
 2. **No file locations in plan results.** A plan has no line numbers, so cnspec reports plan findings against the plan asset only, and GitHub rejects results without a file. The script finds the failing resources in each result (by address, or by matching attribute values against `tfplan.json`), follows the module tree in the plan's `configuration` to the module directory, and points each alert at the `resource` block in the `.tf` source. Findings for `for_each` instances share one alert that lists every address.
 3. **Count-style checks** ("no resource of type X may exist") carry no resource at all. The script points them at every block of the type named in the check's MQL.
+4. **Code scanning category.** cnspec sets the SARIF `automationDetails.id` from the asset name (`cnspec/<asset name>`), and `upload-sarif` keeps an existing ID rather than applying its `category` input. GitHub derives the category from everything before the last `/`, so assets named `x/gcp-hcl` and `x/gcp-plan` share one category, and each upload replaces the other's alerts. The script sets the ID to `cnspec-terraform-hcl/` or `cnspec-terraform-plan/` (`--category`).
 
 With `--hcl-sarif` it also marks plan findings that have no HCL counterpart as `plan-only`.
 

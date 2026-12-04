@@ -23,6 +23,12 @@ Only the Python standard library is used. The .tf parser assumes the code is
 `terraform fmt`-formatted: top-level blocks start in column 0 and end with a
 `}` in column 0.
 
+Both modes set the run's automationDetails.id to --category (default
+cnspec-terraform-hcl / cnspec-terraform-plan). cnspec derives that id from
+the asset name, and upload-sarif keeps an existing id instead of applying its
+own `category` input. Two scans whose asset names share a prefix would then
+land in one code scanning category and replace each other's alerts.
+
 With --summary-md the script also appends a Markdown summary (score, checks,
 alerts by severity, top findings) to a file, for example $GITHUB_STEP_SUMMARY.
 
@@ -505,6 +511,7 @@ def main():
     ap.add_argument("--tf-root", required=True, help="root module directory that was scanned / planned")
     ap.add_argument("--hcl-sarif", help="plan mode: processed HCL SARIF, to tag plan-only findings")
     ap.add_argument("--summary-md", help="append a Markdown summary to this file (e.g. $GITHUB_STEP_SUMMARY)")
+    ap.add_argument("--category", help="code scanning category (default: cnspec-terraform-<mode>)")
     args = ap.parse_args()
 
     sarif = load_json(args.src)
@@ -522,6 +529,11 @@ def main():
             f"plan: {stats['in']} failing checks -> {stats['out']} alerts on .tf source"
             f" ({stats['plan_only']} plan-only, {stats['unresolved']} unresolved)"
         )
+
+    category = args.category or f"cnspec-terraform-{args.mode}"
+    for run in sarif.get("runs", []):
+        details = run.setdefault("automationDetails", {})
+        details["id"] = f"{category}/"
 
     write_json(args.out, sarif)
 
