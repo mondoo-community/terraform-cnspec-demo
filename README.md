@@ -30,6 +30,7 @@ flowchart LR
 | [`.github/workflows/cnspec-terraform.yml`](.github/workflows/cnspec-terraform.yml) | The pipeline: policy lint, HCL scan, plan scan, SARIF upload. |
 | [`scripts/cnspec_sarif_for_github.py`](scripts/cnspec_sarif_for_github.py) | Prepares cnspec SARIF for GitHub (see [below](#why-the-sarif-is-post-processed)). Standard library only. |
 | [`Makefile`](Makefile) | The same flow, locally. |
+| [`examples/sarif/`](examples/sarif) | Sample SARIF of a plan scan: what cnspec writes and what is uploaded to GitHub, with one finding before and after. |
 | [`docs/demo-walkthrough.md`](docs/demo-walkthrough.md) | A talk track for showing the demo. |
 
 ### The Terraform project
@@ -141,6 +142,8 @@ cnspec's SARIF already carries what GitHub needs: repo-relative paths and line r
 4. **Code scanning category.** cnspec sets the SARIF `automationDetails.id` from the asset name (`cnspec/<asset name>`), and `upload-sarif` keeps an existing ID rather than applying its `category` input. GitHub derives the category from everything before the last `/`, so assets named `x/gcp-hcl` and `x/gcp-plan` share one category, and each upload replaces the other's alerts. The script sets the ID to `cnspec-terraform-hcl/` or `cnspec-terraform-plan/` (`--category`).
 
 With `--hcl-sarif` it also marks plan findings that have no HCL counterpart as `plan-only`.
+
+[`examples/sarif/`](examples/sarif) has the plan SARIF of a real run, both as cnspec writes it and as it is uploaded.
 
 ## Using this with a real GCP project
 

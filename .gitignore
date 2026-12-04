@@ -26,3 +26,6 @@ mondoo.yml
 .DS_Store
 .idea/
 .vscode/
+
+# Sample SARIF committed for the docs
+!examples/sarif/*.sarif
