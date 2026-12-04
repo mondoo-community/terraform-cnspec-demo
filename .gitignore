@@ -1,0 +1,28 @@
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Plans are generated in CI and can contain secrets
+tfplan
+tfplan.binary
+tfplan.json
+*.tfplan
+
+# cnspec reports and Mondoo credentials
+reports/
+cnspec-*.sarif
+*.sarif
+mondoo.yml
+*service-account*.json
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

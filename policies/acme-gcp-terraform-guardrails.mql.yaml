@@ -1,0 +1,310 @@
+# Acme Shop: company-specific guardrails for GCP Terraform.
+#
+# These run next to Mondoo's built-in policies (Mondoo GCP Security, CIS GCP,
+# GCP Cost Control, GCP Tagging) and cover rules that only make sense for this
+# company. Each check has a Terraform HCL and a Terraform plan variant, so the
+# same rule applies to the source code and to the resolved plan.
+#
+#   make lint                                   lint this bundle
+#   cnspec scan terraform terraform/gcp -f policies/acme-gcp-terraform-guardrails.mql.yaml --incognito
+#   cnspec bundle publish policies/acme-gcp-terraform-guardrails.mql.yaml   (needs editor rights)
+policies:
+  - uid: acme-gcp-terraform-guardrails
+    name: Acme Shop GCP Terraform Guardrails
+    version: 1.0.0
+    license: MPL-2.0
+    require:
+      - provider: terraform
+    authors:
+      - name: Acme Shop Platform Security
+        email: platform-security@acme-shop.example
+    tags:
+      mondoo.com/category: security
+      mondoo.com/platform: terraform,gcp
+    docs:
+      desc: |
+        Company guardrails for the Acme Shop platform on Google Cloud:
+
+        - Secrets never travel as plaintext environment variables.
+        - Customer data stays in the EU (data residency).
+        - Workloads run only images from the company's Artifact Registry.
+        - Pub/Sub push subscriptions deliver over HTTPS only.
+        - Every resource carries the company label set, and data stores carry a
+          data-classification label.
+    groups:
+      - title: Acme Shop guardrails
+        filters: |
+          asset.platform == "terraform-hcl" || asset.platform == "terraform-plan"
+        checks:
+          - uid: acme-cloud-run-no-plaintext-secrets
+          - uid: acme-eu-data-residency
+          - uid: acme-images-from-company-registry
+          - uid: acme-pubsub-push-https-only
+          - uid: acme-required-labels
+          - uid: acme-data-classification-label
+
+queries:
+  # -------------------------------------------------------------------------
+  - uid: acme-cloud-run-no-plaintext-secrets
+    title: Cloud Run must read secrets from Secret Manager, not plaintext env vars
+    impact: 90
+    variants:
+      - uid: acme-cloud-run-no-plaintext-secrets-terraform-hcl
+      - uid: acme-cloud-run-no-plaintext-secrets-terraform-plan
+    docs:
+      desc: |
+        Environment variables whose names look like credentials (TOKEN, SECRET, PASSWORD,
+        API_KEY, PRIVATE_KEY) must get their value from Secret Manager through
+        `value_source.secret_key_ref`. A literal `value` ends up in the Terraform state,
+        in the plan output of every CI run and in the Cloud Run revision, where anyone
+        with `run.services.get` can read it.
+      remediation:
+        - id: terraform
+          desc: |
+            Store the value in Secret Manager and reference it:
+
+            ```hcl
+            env {
+              name = "ADMIN_API_TOKEN"
+              value_source {
+                secret_key_ref {
+                  secret  = google_secret_manager_secret.admin_api_token.secret_id
+                  version = "latest"
+                }
+              }
+            }
+            ```
+    refs:
+      - title: Cloud Run - Configure secrets
+        url: https://cloud.google.com/run/docs/configuring/services/secrets
+
+  - uid: acme-cloud-run-no-plaintext-secrets-terraform-hcl
+    filters: |
+      asset.platform == "terraform-hcl"
+      terraform.resources.contains(nameLabel == "google_cloud_run_v2_service")
+    mql: |
+      terraform.resources.where(nameLabel == "google_cloud_run_v2_service").all(
+        blocks.where(type == "template").all(
+          blocks.where(type == "containers").all(
+            blocks.where(type == "env").all(
+              arguments["name"] != /(?i)(token|secret|passw(or)?d|api_?key|private_?key|credential)/ ||
+              arguments["value"] == empty
+            )
+          )
+        )
+      )
+
+  - uid: acme-cloud-run-no-plaintext-secrets-terraform-plan
+    filters: |
+      asset.platform == "terraform-plan"
+      terraform.plan.resourceChanges.contains(type == "google_cloud_run_v2_service")
+    mql: |
+      terraform.plan.resourceChanges.where(type == "google_cloud_run_v2_service").all(
+        change.after["template"].all(
+          _["containers"].all(
+            _["env"].all(
+              _["name"] != /(?i)(token|secret|passw(or)?d|api_?key|private_?key|credential)/ ||
+              _["value"] == empty
+            )
+          )
+        )
+      )
+
+  # -------------------------------------------------------------------------
+  - uid: acme-eu-data-residency
+    title: Data stores and compute must be created in EU locations
+    impact: 80
+    variants:
+      - uid: acme-eu-data-residency-terraform-hcl
+      - uid: acme-eu-data-residency-terraform-plan
+    docs:
+      desc: |
+        Acme Shop processes personal data of EU customers. Under the company's GDPR
+        commitments, buckets, databases, clusters, Cloud Run services, key rings and
+        subnets must live in an EU multi-region (`EU`, `EUR4`) or a `europe-*` region.
+      remediation:
+        - id: terraform
+          desc: |
+            Set `location` or `region` to an EU location, for example
+            `location = "EU"` for buckets and `region = "europe-west3"` for Cloud SQL.
+
+  - uid: acme-eu-data-residency-terraform-hcl
+    filters: |
+      asset.platform == "terraform-hcl"
+      terraform.resources.contains(nameLabel == /^google_(storage_bucket|sql_database_instance|container_cluster|cloud_run_v2_service|kms_key_ring|compute_subnetwork)$/)
+    mql: |
+      terraform.resources.where(nameLabel == "google_storage_bucket").all(
+        arguments["location"] == /^(?i)(EU|EUR[0-9]+|europe-[a-z0-9-]+)$/
+      )
+      terraform.resources.where(nameLabel == /^google_(sql_database_instance|compute_subnetwork)$/).all(
+        arguments["region"] == /^europe-/
+      )
+      terraform.resources.where(nameLabel == /^google_(container_cluster|cloud_run_v2_service|kms_key_ring)$/).all(
+        arguments["location"] == /^europe-/
+      )
+
+  - uid: acme-eu-data-residency-terraform-plan
+    filters: |
+      asset.platform == "terraform-plan"
+      terraform.plan.resourceChanges.contains(type == /^google_(storage_bucket|sql_database_instance|container_cluster|cloud_run_v2_service|kms_key_ring|compute_subnetwork)$/)
+    mql: |
+      terraform.plan.resourceChanges.where(type == "google_storage_bucket").all(
+        change.after["location"] == /^(?i)(EU|EUR[0-9]+|europe-[a-z0-9-]+)$/
+      )
+      terraform.plan.resourceChanges.where(type == /^google_(sql_database_instance|compute_subnetwork)$/).all(
+        change.after["region"] == /^europe-/
+      )
+      terraform.plan.resourceChanges.where(type == /^google_(container_cluster|cloud_run_v2_service|kms_key_ring)$/).all(
+        change.after["location"] == /^europe-/
+      )
+
+  # -------------------------------------------------------------------------
+  - uid: acme-images-from-company-registry
+    title: Cloud Run services must run images from the Acme Shop Artifact Registry
+    impact: 70
+    variants:
+      - uid: acme-images-from-company-registry-terraform-hcl
+      - uid: acme-images-from-company-registry-terraform-plan
+    docs:
+      desc: |
+        Only images built by the Acme Shop pipeline, signed and scanned, are pushed to
+        `europe-docker.pkg.dev/acme-shop-*`. Images from Docker Hub or other public
+        registries skip those controls.
+      remediation:
+        - id: terraform
+          desc: |
+            Build and push the image through the CI pipeline and reference it as
+            `europe-docker.pkg.dev/acme-shop-prod-424242/apps/<name>:<version>`.
+
+  - uid: acme-images-from-company-registry-terraform-hcl
+    filters: |
+      asset.platform == "terraform-hcl"
+      terraform.resources.contains(nameLabel == "google_cloud_run_v2_service")
+    mql: |
+      terraform.resources.where(nameLabel == "google_cloud_run_v2_service").all(
+        blocks.where(type == "template").all(
+          blocks.where(type == "containers").all(
+            arguments["image"] == /^europe-docker\.pkg\.dev\/acme-shop-[a-z0-9-]+\//
+          )
+        )
+      )
+
+  - uid: acme-images-from-company-registry-terraform-plan
+    filters: |
+      asset.platform == "terraform-plan"
+      terraform.plan.resourceChanges.contains(type == "google_cloud_run_v2_service")
+    mql: |
+      terraform.plan.resourceChanges.where(type == "google_cloud_run_v2_service").all(
+        change.after["template"].all(
+          _["containers"].all(
+            _["image"] == /^europe-docker\.pkg\.dev\/acme-shop-[a-z0-9-]+\//
+          )
+        )
+      )
+
+  # -------------------------------------------------------------------------
+  - uid: acme-pubsub-push-https-only
+    title: Pub/Sub push subscriptions must deliver to HTTPS endpoints
+    impact: 75
+    variants:
+      - uid: acme-pubsub-push-https-only-terraform-hcl
+      - uid: acme-pubsub-push-https-only-terraform-plan
+    docs:
+      desc: |
+        A push subscription with an `http://` endpoint sends order and clickstream
+        events across the internet unencrypted.
+      remediation:
+        - id: terraform
+          desc: |
+            Use an `https://` endpoint, and add an `oidc_token` block so the receiver can
+            authenticate Pub/Sub.
+
+  - uid: acme-pubsub-push-https-only-terraform-hcl
+    filters: |
+      asset.platform == "terraform-hcl"
+      terraform.resources.contains(nameLabel == "google_pubsub_subscription")
+    mql: |
+      terraform.resources.where(nameLabel == "google_pubsub_subscription").all(
+        blocks.where(type == "push_config").all(
+          arguments["push_endpoint"] == /^https:\/\//
+        )
+      )
+
+  - uid: acme-pubsub-push-https-only-terraform-plan
+    filters: |
+      asset.platform == "terraform-plan"
+      terraform.plan.resourceChanges.contains(type == "google_pubsub_subscription")
+    mql: |
+      terraform.plan.resourceChanges.where(type == "google_pubsub_subscription").all(
+        change.after["push_config"].all(
+          _["push_endpoint"] == /^https:\/\//
+        )
+      )
+
+  # -------------------------------------------------------------------------
+  # Labels are a plan-only check. In this code base labels come from module
+  # inputs (`labels = var.labels`, `merge(...)`) and from the provider's
+  # `default_labels`. A static HCL scan cannot resolve either; the plan's
+  # `effective_labels` holds the labels each resource really gets.
+  - uid: acme-required-labels
+    title: Resources must carry the Acme Shop label set
+    impact: 50
+    variants:
+      - uid: acme-required-labels-terraform-plan
+    docs:
+      desc: |
+        Every labelable resource must carry `app`, `environment`, `owner` and
+        `cost-center`, for chargeback and incident routing. Labels set through the
+        provider's `default_labels` count.
+      remediation:
+        - id: terraform
+          desc: |
+            Set the labels once in the provider block:
+
+            ```hcl
+            provider "google" {
+              default_labels = {
+                app         = "acme-shop"
+                environment = var.environment
+                owner       = var.owner
+                cost-center = var.cost_center
+              }
+            }
+            ```
+
+  - uid: acme-required-labels-terraform-plan
+    filters: |
+      asset.platform == "terraform-plan"
+      terraform.plan.resourceChanges.contains(change.after["effective_labels"] != empty)
+    mql: |
+      terraform.plan.resourceChanges.where(change.after["effective_labels"] != empty).all(
+        change.after["effective_labels"].keys.containsAll(["app", "environment", "owner", "cost-center"])
+      )
+
+  - uid: acme-data-classification-label
+    title: Buckets and BigQuery datasets must carry a data-classification label
+    impact: 65
+    variants:
+      - uid: acme-data-classification-label-terraform-plan
+    docs:
+      desc: |
+        Data stores must declare how sensitive their data is, so that DLP scans,
+        retention and access reviews treat them correctly. The `data-classification`
+        label must be one of `public`, `internal`, `confidential` or `restricted`.
+      remediation:
+        - id: terraform
+          desc: |
+            Add the label next to the common labels:
+
+            ```hcl
+            labels = merge(var.labels, { data-classification = "confidential" })
+            ```
+
+  - uid: acme-data-classification-label-terraform-plan
+    filters: |
+      asset.platform == "terraform-plan"
+      terraform.plan.resourceChanges.contains(type == /^google_(storage_bucket|bigquery_dataset)$/)
+    mql: |
+      terraform.plan.resourceChanges.where(type == /^google_(storage_bucket|bigquery_dataset)$/).all(
+        change.after["effective_labels"]["data-classification"] == /^(public|internal|confidential|restricted)$/
+      )

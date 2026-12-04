@@ -1,0 +1,197 @@
+name: cnspec Terraform scan
+
+# Scans the GCP Terraform code twice with Mondoo cnspec and publishes the
+# results to GitHub code scanning (Security tab and pull request checks):
+#
+#   1. policy-lint     lints the custom policy bundle in policies/
+#   2. terraform-hcl   static scan of the .tf source
+#   3. terraform-plan  terraform plan -> JSON -> scan of the resolved plan
+#
+# Which checks run is decided in Mondoo: cnspec uses the policies assigned to
+# the space that the MONDOO_CONFIG_BASE64 service account belongs to. Results
+# are also stored in that space.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    # Mondoo updates its policies continuously. A weekly scan of main picks up
+    # new checks even when the Terraform code did not change.
+    - cron: "17 6 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  TF_DIR: terraform/gcp
+  REPORTS: reports
+
+jobs:
+  policy-lint:
+    name: cnspec · policy lint
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Lint custom policy bundles
+        uses: mondoohq/actions/cnspec-lint@v14.0.0
+        with:
+          path: policies
+          output-file: cnspec-policy-lint.sarif
+
+      - name: Upload lint results to GitHub code scanning
+        if: ${{ !cancelled() && hashFiles('cnspec-policy-lint.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: cnspec-policy-lint.sarif
+          category: cnspec-policy-lint
+
+  terraform-hcl:
+    name: cnspec · Terraform HCL
+    runs-on: ubuntu-latest
+    # Pull requests from forks get no secrets, so they cannot reach Mondoo.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Prepare report directory
+        run: mkdir -p "$REPORTS"
+
+      - name: Scan Terraform HCL with cnspec
+        uses: mondoohq/actions@v14.0.0
+        with:
+          service-account-credentials: ${{ secrets.MONDOO_CONFIG_BASE64 }}
+          args: >-
+            scan terraform ${{ env.TF_DIR }}
+            --asset-name terraform-cnspec-demo/gcp-hcl
+            --annotation repository=${{ github.repository }}
+            --annotation ref=${{ github.head_ref || github.ref_name }}
+            --output compact
+            --output sarif,file=${{ env.REPORTS }}/cnspec-hcl.sarif
+
+      # The cnspec container runs as root and writes reports with mode 0600.
+      - name: Take ownership of the report
+        run: sudo chown -R "$(id -u):$(id -g)" "$REPORTS"
+
+      - name: Prepare SARIF for GitHub code scanning
+        run: |
+          python3 scripts/cnspec_sarif_for_github.py hcl \
+            --tf-root "$TF_DIR" \
+            --in "$REPORTS/cnspec-hcl.sarif" \
+            --out "$REPORTS/cnspec-hcl.github.sarif" \
+            --summary-md "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results to GitHub code scanning
+        if: ${{ !cancelled() && hashFiles('reports/cnspec-hcl.github.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: ${{ env.REPORTS }}/cnspec-hcl.github.sarif
+          category: cnspec-terraform-hcl
+
+      - name: Keep the SARIF reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: cnspec-terraform-hcl
+          path: ${{ env.REPORTS }}/
+          retention-days: 14
+
+  terraform-plan:
+    name: cnspec · Terraform plan
+    runs-on: ubuntu-latest
+    needs: terraform-hcl
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_wrapper: false
+
+      # This demo has no real GCP project behind it. A placeholder token satisfies
+      # the Google provider and -refresh=false keeps Terraform from calling any
+      # Google API, so the plan only describes what would be created.
+      #
+      # For a real project, authenticate with Workload Identity Federation instead
+      # (google-github-actions/auth), add a remote backend, and drop the
+      # placeholder token and -refresh=false.
+      - name: Terraform plan
+        working-directory: ${{ env.TF_DIR }}
+        env:
+          GOOGLE_OAUTH_ACCESS_TOKEN: offline-plan-placeholder-token
+        run: |
+          terraform init -input=false -backend=false
+          terraform plan -input=false -lock=false -refresh=false -out=tfplan.binary
+          terraform show -json tfplan.binary > tfplan.json
+
+      - name: Prepare report directory
+        run: mkdir -p "$REPORTS"
+
+      - name: Scan Terraform plan with cnspec
+        uses: mondoohq/actions@v14.0.0
+        with:
+          service-account-credentials: ${{ secrets.MONDOO_CONFIG_BASE64 }}
+          args: >-
+            scan terraform plan ${{ env.TF_DIR }}/tfplan.json
+            --asset-name terraform-cnspec-demo/gcp-plan
+            --annotation repository=${{ github.repository }}
+            --annotation ref=${{ github.head_ref || github.ref_name }}
+            --output compact
+            --output sarif,file=${{ env.REPORTS }}/cnspec-plan.sarif
+
+      - name: Take ownership of the report
+        run: sudo chown -R "$(id -u):$(id -g)" "$REPORTS"
+
+      # The HCL results tell the script which plan findings the static scan missed.
+      - name: Download HCL results
+        uses: actions/download-artifact@v8
+        with:
+          name: cnspec-terraform-hcl
+          path: ${{ env.REPORTS }}/hcl
+
+      - name: Prepare SARIF for GitHub code scanning
+        run: |
+          python3 scripts/cnspec_sarif_for_github.py plan \
+            --tf-root "$TF_DIR" \
+            --plan-json "$TF_DIR/tfplan.json" \
+            --hcl-sarif "$REPORTS/hcl/cnspec-hcl.github.sarif" \
+            --in "$REPORTS/cnspec-plan.sarif" \
+            --out "$REPORTS/cnspec-plan.github.sarif" \
+            --summary-md "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results to GitHub code scanning
+        if: ${{ !cancelled() && hashFiles('reports/cnspec-plan.github.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: ${{ env.REPORTS }}/cnspec-plan.github.sarif
+          category: cnspec-terraform-plan
+
+      # The plan JSON is not kept: in a real project it can contain secrets.
+      - name: Keep the SARIF reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: cnspec-terraform-plan
+          path: |
+            ${{ env.REPORTS }}/cnspec-plan.sarif
+            ${{ env.REPORTS }}/cnspec-plan.github.sarif
+          retention-days: 14
